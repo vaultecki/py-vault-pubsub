@@ -74,11 +74,27 @@ darf sie nutzen.
 | Anfrage | Antwort |
 |---|---|
 | `{"cmd": "publish", "topic": "t", "payload": "text"}` | `{"status": "ok", "cmd": "publish"}` |
-| `{"cmd": "subscribe", "topic": "t"}` | `{"status": "ok", "cmd": "subscribe"}` |
+| `{"cmd": "subscribe", "topic": "t"}` | `{"status": "ok", "cmd": "subscribe", "expires_in": 60}` |
+| `{"cmd": "unsubscribe", "topic": "t"}` | `{"status": "ok", "cmd": "unsubscribe"}` |
 | `{"cmd": "list_topics"}` | `{"status": "ok", "topics": {"t": ["<node_id>"]}}` |
 | ungültig oder nicht möglich | `{"status": "error", "msg": "..."}` |
 
+### Nachrichten empfangen
+
+Nach `subscribe` schickt der Node jede Nachricht des Topics an die Adresse, von der der Befehl kam:
+
+```json
+{"event": "message", "topic": "t", "source": "<node_id>", "payload": "25.5"}
+```
+
+- Ist der Inhalt kein gültiges UTF-8, steht er stattdessen als Base64 in `payload_base64`.
+- Passt die Nachricht nicht in ein UDP-Paket (rund 64 KB als JSON), kommen statt des Inhalts `error` und
+  `size`.
+- Nur Nachrichten haben das Feld `event`. Sie können auch vor der Antwort auf `subscribe` eintreffen.
+- Das Abo läuft nach `expires_in` Sekunden ab. Programme erneuern es mit einem weiteren `subscribe`.
+
 Einschränkungen:
 
-- `subscribe` abonniert das Topic, leitet eingehende Nachrichten aber nicht an das Programm weiter.
 - Topics lassen sich hier nicht anbieten.
+- Der Node selbst behält sein Abo, auch wenn kein Programm mehr zuhört.
+- UDP garantiert keine Zustellung. Liest ein Programm zu langsam, gehen Nachrichten verloren.
