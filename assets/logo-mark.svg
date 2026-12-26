@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="t">
+  <title id="t">py-vault-pubsub</title>
+  <!-- Tresortür als Hub: Schlüsselloch in der Mitte, drei Nodes am Handrad -->
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="#14323F"/>
+  <circle cx="64" cy="66" r="38" fill="none" stroke="#5FB7B0" stroke-width="6"/>
+  <g fill="#14323F">
+    <circle cx="64" cy="28" r="17"/>
+    <circle cx="96.9" cy="85" r="17"/>
+    <circle cx="31.1" cy="85" r="17"/>
+  </g>
+  <path d="M64 66V28M64 66l32.9 19M64 66l-32.9 19" stroke="#F2B544" stroke-width="7"/>
+  <g fill="#F2B544">
+    <circle cx="64" cy="28" r="11.5"/>
+    <circle cx="96.9" cy="85" r="11.5"/>
+    <circle cx="31.1" cy="85" r="11.5"/>
+  </g>
+  <circle cx="64" cy="66" r="21" fill="#14323F"/>
+  <circle cx="64" cy="66" r="17.5" fill="#F6F3EA"/>
+  <path d="M64 56a6.5 6.5 0 0 0-3.600 11.900L58 77h12l-2.400-9.100A6.5 6.5 0 0 0 64 56z" fill="#14323F"/>
+</svg>

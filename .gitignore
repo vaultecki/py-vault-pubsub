@@ -64,3 +64,13 @@ target/
 .vscode/
 .idea/
 
+
+# Laufzeitdaten: Configs enthalten den privaten Schlüssel im Klartext
+/config*.json
+/node_*.json
+message_logs/
+
+# Werkzeug-Caches
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/

@@ -1,50 +1,85 @@
 import asyncio
+import contextlib
+import hashlib
 import json
 import logging
 import os
-from typing import Dict, Set, Callable, List, Optional, Tuple
-from dataclasses import dataclass, asdict, field
-from datetime import datetime
 import socket
 import struct
-import uuid
+import time
+from collections.abc import Callable, Coroutine
+from dataclasses import dataclass
+from datetime import datetime
+from enum import IntEnum
 from pathlib import Path
+from typing import Any
 
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from cryptography.hazmat.primitives.kdf import pbkdf2 as PBKDF2
-from cryptography.hazmat.primitives import hashes
-import os
+from nacl.exceptions import CryptoError
+from nacl.public import SealedBox
+from nacl.signing import SigningKey, VerifyKey
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
 logger = logging.getLogger(__name__)
 
-# Protocol IDs
-TOPIC_REGISTRY_PROTOCOL = "/topic-registry/1.0.0"
-MESSAGE_PROTOCOL = "/pubsub-message/1.0.0"
-PEER_AUTH_PROTOCOL = "/peer-auth/1.0.0"
+PROTOCOL_VERSION = 1
+KEY_SIZE = 32
+SIGNATURE_SIZE = 64
+
+DISCOVERY_GROUP = '239.255.77.80'
+DISCOVERY_PORT = 45454
+ANNOUNCE_INTERVAL = 5
+NODE_TIMEOUT = 30
+
+SUBSCRIBE_INTERVAL = 5
+SUBSCRIPTION_TIMEOUT = 30
+
+# So weit dürfen die Uhren zweier Nodes höchstens auseinanderliegen
+MAX_CLOCK_SKEW = 120
+MAX_FRAME_SIZE = 1024 * 1024
+MAX_PEER_REQUESTS = 100
+CONNECT_TIMEOUT = 5
+
+# Trennt die beiden Signaturzwecke, damit keine Signatur im anderen Kontext gilt
+MESSAGE_CONTEXT = b'py-vault-pubsub/message/1'
+ANNOUNCE_CONTEXT = b'py-vault-pubsub/announce/1'
+
+# Version, Typ, Absender, Empfänger, Sequenznummer (Zeit in ns)
+HEADER = struct.Struct('>BB32s32sQ')
+
+MessageCallback = Callable[[str, bytes], Coroutine[Any, Any, None]]
+
+
+class ProtocolError(Exception):
+    """Paket ist ungültig, gefälscht, veraltet oder nicht für uns bestimmt"""
+
+
+class MessageType(IntEnum):
+    TOPIC_MESSAGE = 1
+    SUBSCRIBE = 2
+    PEER_REQUEST = 3
 
 
 @dataclass
-class TopicInfo:
-    """Informationen über einen angebotenen Topic"""
-    name: str
-    provider_peer_id: str
-    provider_node_id: str
-    timestamp: float
+class KnownNode:
+    """Per Discovery gefundener Node. Das sagt nichts über Vertrauen aus."""
+
+    ip: str
+    port: int
+    topics: list[str]
+    timestamp: int  # vom Absender signiert, in ns
+    last_seen: float  # eigene monotone Uhr
 
 
-@dataclass
-class NodeInfo:
-    """Information über einen Node im Netzwerk"""
-    node_id: str
-    peer_id: str
-    public_key: str
-    topics: List[str] = field(default_factory=list)
-    last_seen: float = field(default_factory=lambda: datetime.now().timestamp())
-    verified: bool = False
+def parse_node_id(node_id: str) -> VerifyKey:
+    """Die Node ID ist der hexkodierte Ed25519-Public-Key"""
+    key = bytes.fromhex(node_id)
+    if len(key) != KEY_SIZE or key.hex() != node_id:
+        raise ValueError(f"Ungültige Node ID: {node_id!r}")
+    verify_key = VerifyKey(key)
+    try:
+        verify_key.to_curve25519_public_key()
+    except CryptoError as e:
+        raise ValueError(f"Node ID ist kein gültiger Schlüssel: {node_id!r}") from e
+    return verify_key
 
 
 class ConfigManager:
@@ -52,1073 +87,624 @@ class ConfigManager:
 
     def __init__(self, config_path: str = "config.json"):
         self.config_path = Path(config_path)
-        self.config = self._load_config()
+        self.signing_key: SigningKey
+        self.peers: dict[str, dict[str, Any]] = {}
+        self._load()
 
-    def _load_config(self) -> dict:
+    def _load(self) -> None:
         """Konfiguration laden oder neu erstellen"""
+        data: dict[str, Any] = {}
         if self.config_path.exists():
-            with open(self.config_path, 'r') as f:
-                return json.load(f)
+            data = json.loads(self.config_path.read_text(encoding='utf-8'))
+
+        if data.get('signing_key'):
+            self.signing_key = SigningKey(bytes.fromhex(data['signing_key']))
+            self.peers = data.get('peers', {})
+            for node_id in self.peers:
+                parse_node_id(node_id)
+        elif data.get('private_key') or data.get('peers'):
+            # Nicht überschreiben: Darin stehen Schlüssel oder Peers des alten Formats
+            raise ValueError(
+                f"{self.config_path} hat ein altes Format. Bitte umbenennen oder löschen."
+            )
         else:
-            return {
-                'node_id': None,
-                'private_key': None,
-                'public_key': None,
-                'peers': {},
-                'dht_bootstrap_peers': []
-            }
-
-    def save(self):
-        """Konfiguration speichern"""
-        with open(self.config_path, 'w') as f:
-            json.dump(self.config, f, indent=2)
-        logger.info(f"Konfiguration gespeichert: {self.config_path}")
-
-    def get_node_id(self) -> str:
-        """Node ID abrufen oder erstellen"""
-        if not self.config.get('node_id'):
-            self.config['node_id'] = str(uuid.uuid4())
+            logger.info("Erzeuge neues Schlüsselpaar")
+            self.signing_key = SigningKey.generate()
             self.save()
-        return self.config['node_id']
 
-    def set_keys(self, private_key_pem: str, public_key_pem: str):
-        """Schlüssel speichern"""
-        self.config['private_key'] = private_key_pem
-        self.config['public_key'] = public_key_pem
-        self.save()
+    @property
+    def node_id(self) -> str:
+        return bytes(self.signing_key.verify_key).hex()
 
-    def get_private_key_pem(self) -> Optional[str]:
-        """Private Key abrufen"""
-        return self.config.get('private_key')
-
-    def get_public_key_pem(self) -> Optional[str]:
-        """Public Key abrufen"""
-        return self.config.get('public_key')
-
-    def add_peer(self, node_id: str, peer_id: str, public_key: str):
-        """Verifizierten Peer hinzufügen"""
-        if 'peers' not in self.config:
-            self.config['peers'] = {}
-        self.config['peers'][node_id] = {
-            'peer_id': peer_id,
-            'public_key': public_key,
-            'timestamp': datetime.now().timestamp()
+    def save(self) -> None:
+        """Atomar speichern, nur für den eigenen Benutzer lesbar"""
+        data = {
+            'node_id': self.node_id,
+            'signing_key': bytes(self.signing_key).hex(),
+            'peers': self.peers,
         }
-        self.save()
-        logger.info(f"Peer hinzugefügt: {node_id}")
+        tmp_path = self.config_path.with_name(self.config_path.name + '.tmp')
+        tmp_path.unlink(missing_ok=True)
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2)
+        tmp_path.replace(self.config_path)
 
-    def get_peer(self, node_id: str) -> Optional[dict]:
-        """Peer abrufen"""
-        return self.config.get('peers', {}).get(node_id)
+    def add_peer(self, node_id: str) -> None:
+        """Node als vertrauenswürdig speichern"""
+        parse_node_id(node_id)
+        if node_id not in self.peers:
+            self.peers[node_id] = {'added': datetime.now().isoformat(timespec='seconds')}
+            self.save()
+            logger.info(f"Peer hinzugefügt: {node_id}")
 
-    def get_all_peers(self) -> dict:
-        """Alle Peers abrufen"""
-        return self.config.get('peers', {})
+    def remove_peer(self, node_id: str) -> None:
+        """Vertrauen entziehen"""
+        if self.peers.pop(node_id, None) is not None:
+            self.save()
+            logger.info(f"Peer entfernt: {node_id}")
 
 
 class CryptoManager:
-    """Verwaltet Verschlüsselung und Signierung"""
+    """Signiert mit Ed25519 und verschlüsselt mit SealedBox (X25519, XSalsa20-Poly1305).
 
-    def __init__(self, config: ConfigManager):
-        self.config = config
-        self.private_key = None
-        self.public_key = None
-        self.session_keys: Dict[str, bytes] = {}  # node_id -> shared_key
-        self._load_or_create_keys()
+    Eine SealedBox verrät dem Empfänger nicht, wer sie geschlossen hat. Deshalb liegt
+    in jeder Box eine Signatur, die auch Typ, Empfänger und Sequenznummer abdeckt.
+    """
 
-    def _load_or_create_keys(self):
-        """Schlüssel laden oder neu generieren"""
-        private_pem = self.config.get_private_key_pem()
-        public_pem = self.config.get_public_key_pem()
+    def __init__(self, signing_key: SigningKey):
+        self.signing_key = signing_key
+        self.public_key = bytes(signing_key.verify_key)
+        self._box = SealedBox(signing_key.to_curve25519_private_key())
+        self._last_sent = 0
+        self._last_received: dict[bytes, int] = {}
 
-        if private_pem and public_pem:
-            self.private_key = serialization.load_pem_private_key(
-                private_pem.encode(),
-                password=None,
-                backend=default_backend()
+    def _next_sequence(self) -> int:
+        self._last_sent = max(time.time_ns(), self._last_sent + 1)
+        return self._last_sent
+
+    def seal(self, recipient_id: str, msg_type: MessageType, payload: bytes) -> bytes:
+        """Nachricht signieren und für den Empfänger verschlüsseln"""
+        recipient = parse_node_id(recipient_id)
+        message = (
+            HEADER.pack(
+                PROTOCOL_VERSION,
+                msg_type,
+                self.public_key,
+                bytes(recipient),
+                self._next_sequence(),
             )
-            self.public_key = serialization.load_pem_public_key(
-                public_pem.encode(),
-                backend=default_backend()
-            )
-            logger.info("Schlüssel geladen")
-        else:
-            self._generate_keys()
-
-    def _generate_keys(self):
-        """Neue Ed25519-Schlüssel generieren"""
-        logger.info("Generiere neue Ed25519-Schlüssel...")
-        self.private_key = ed25519.Ed25519PrivateKey.generate()
-        self.public_key = self.private_key.public_key()
-
-        private_pem = self.private_key.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption()
-        ).decode()
-
-        public_pem = self.public_key.public_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PublicFormat.SubjectPublicKeyInfo
-        ).decode()
-
-        self.config.set_keys(private_pem, public_pem)
-
-    def sign_message(self, data: bytes) -> bytes:
-        """Nachricht mit Ed25519 signieren"""
-        return self.private_key.sign(data)
-
-    def verify_signature(self, public_key_pem: str, data: bytes, signature: bytes) -> bool:
-        """Ed25519 Signatur verifizieren"""
-        try:
-            public_key = serialization.load_pem_public_key(
-                public_key_pem.encode(),
-                backend=default_backend()
-            )
-            public_key.verify(signature, data)
-            return True
-        except Exception as e:
-            logger.error(f"Signaturverifikation fehlgeschlagen: {e}")
-            return False
-
-    def get_public_key_pem(self) -> str:
-        """Public Key als PEM abrufen"""
-        return self.public_key.public_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PublicFormat.SubjectPublicKeyInfo
-        ).decode()
-
-    def derive_session_key(self, peer_node_id: str, peer_public_key_pem: str) -> bytes:
-        """Session Key mit Peer ableiten (ECDH-like)"""
-        if peer_node_id in self.session_keys:
-            return self.session_keys[peer_node_id]
-
-        # Einfache Key Derivation: Hash von kombinierten Public Keys
-        combined = (self.get_public_key_pem() + peer_public_key_pem).encode()
-
-        kdf = PBKDF2(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=b'node_session_salt',
-            iterations=100000,
-            backend=default_backend()
+            + payload
         )
+        signature = self.signing_key.sign(MESSAGE_CONTEXT + message).signature
+        return SealedBox(recipient.to_curve25519_public_key()).encrypt(signature + message)
 
-        session_key = kdf.derive(combined)
-        self.session_keys[peer_node_id] = session_key
+    def open(
+        self, sealed: bytes, is_allowed: Callable[[str, MessageType], bool]
+    ) -> tuple[str, MessageType, bytes]:
+        """Nachricht entschlüsseln und vollständig prüfen: (Node ID, Typ, Inhalt)
 
-        logger.debug(f"Session Key mit {peer_node_id[:8]}... erstellt")
-        return session_key
-
-    def encrypt_message(self, peer_node_id: str, peer_public_key_pem: str, plaintext: bytes) -> bytes:
-        """Nachricht mit AES-256-GCM verschlüsseln"""
-        session_key = self.derive_session_key(peer_node_id, peer_public_key_pem)
-
-        # IV generieren
-        iv = os.urandom(12)
-
-        # AES-256-GCM Cipher
-        cipher = Cipher(
-            algorithms.AES(session_key),
-            modes.GCM(iv),
-            backend=default_backend()
-        )
-        encryptor = cipher.encryptor()
-
-        ciphertext = encryptor.update(plaintext) + encryptor.finalize()
-
-        # Format: [iv:12][tag:16][ciphertext:variable]
-        return iv + encryptor.tag + ciphertext
-
-    def decrypt_message(self, peer_node_id: str, peer_public_key_pem: str, encrypted: bytes) -> bytes:
-        """Nachricht mit AES-256-GCM entschlüsseln"""
+        Erst nach allen Prüfungen, auch `is_allowed`, wird die Sequenznummer gespeichert.
+        Fremde können den Speicher dadurch nicht füllen.
+        """
         try:
-            session_key = self.derive_session_key(peer_node_id, peer_public_key_pem)
+            plain = self._box.decrypt(sealed)
+            signature, message = plain[:SIGNATURE_SIZE], plain[SIGNATURE_SIZE:]
+            version, type_id, sender, recipient, sequence = HEADER.unpack_from(message)
+            if version != PROTOCOL_VERSION:
+                raise ProtocolError(f"Unbekannte Protokollversion {version}")
+            VerifyKey(sender).verify(MESSAGE_CONTEXT + message, signature)
+            msg_type = MessageType(type_id)
+        except (CryptoError, ValueError, TypeError, struct.error) as e:
+            raise ProtocolError(f"Ungültige Nachricht: {e}") from e
 
-            # Extrahiere IV, Tag und Ciphertext
-            iv = encrypted[:12]
-            tag = encrypted[12:28]
-            ciphertext = encrypted[28:]
+        if recipient != self.public_key:
+            raise ProtocolError("Nachricht ist für einen anderen Node bestimmt")
+        sender_id = sender.hex()
+        if not is_allowed(sender_id, msg_type):
+            raise ProtocolError(f"{msg_type.name} von {sender_id[:8]}... nicht erlaubt")
+        if not is_fresh(sequence):
+            raise ProtocolError(f"Zeitstempel von {sender_id[:8]}... weicht zu stark ab")
+        if sequence <= self._last_received.get(sender, 0):
+            raise ProtocolError(f"Nachricht von {sender_id[:8]}... wurde wiederholt")
+        self._last_received[sender] = sequence
+        return sender_id, msg_type, message[HEADER.size :]
 
-            # AES-256-GCM Cipher
-            cipher = Cipher(
-                algorithms.AES(session_key),
-                modes.GCM(iv, tag),
-                backend=default_backend()
-            )
-            decryptor = cipher.decryptor()
 
-            plaintext = decryptor.update(ciphertext) + decryptor.finalize()
-            return plaintext
-        except Exception as e:
-            logger.error(f"Entschlüsselung fehlgeschlagen: {e}")
-            raise
+def is_fresh(timestamp_ns: int) -> bool:
+    """Prüfen, ob ein Zeitstempel im erlaubten Fenster liegt"""
+    return abs(time.time_ns() - timestamp_ns) <= MAX_CLOCK_SKEW * 1_000_000_000
+
+
+async def read_frame(reader: asyncio.StreamReader) -> bytes:
+    """Eine Nachricht mit vorangestellter Länge lesen"""
+    size = int.from_bytes(await reader.readexactly(4))
+    if size > MAX_FRAME_SIZE:
+        raise ProtocolError(f"Nachricht zu groß: {size} Bytes")
+    return await reader.readexactly(size)
+
+
+def encode_topic_message(topic: str, payload: bytes) -> bytes:
+    name = topic.encode('utf-8')
+    return struct.pack('>H', len(name)) + name + payload
+
+
+def decode_topic_message(data: bytes) -> tuple[str, bytes]:
+    (size,) = struct.unpack_from('>H', data)
+    if len(data) < 2 + size:
+        raise ValueError("Topic abgeschnitten")
+    return data[2 : 2 + size].decode('utf-8'), data[2 + size :]
 
 
 class MessageLogger:
-    """Logging aller Nachrichten"""
+    """Protokolliert Metadaten aller Nachrichten"""
 
     def __init__(self, log_dir: str = "message_logs"):
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(exist_ok=True)
-        self.log_file = self.log_dir / f"messages_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+        self.log_file = self.log_dir / f"messages_{datetime.now():%Y%m%d_%H%M%S}.log"
 
-    async def log_message(self, direction: str, topic: str, source_node_id: str,
-                          payload: bytes, signature: str, verified: bool):
+    def log_message(self, direction: str, topic: str, source_node_id: str, payload: bytes) -> None:
         """Nachricht protokollieren"""
+        entry = {
+            'timestamp': datetime.now().isoformat(),
+            'direction': direction,
+            'topic': topic,
+            'source_node_id': source_node_id,
+            'payload_size': len(payload),
+            'payload_hash': hashlib.sha256(payload).hexdigest(),
+        }
         try:
-            log_entry = {
-                'timestamp': datetime.now().isoformat(),
-                'direction': direction,
-                'topic': topic,
-                'source_node_id': source_node_id,
-                'payload_size': len(payload),
-                'payload_hash': hashlib.sha256(payload).hexdigest(),
-                'signature': signature[:32] + '...',
-                'verified': verified
-            }
-
-            with open(self.log_file, 'a') as f:
-                f.write(json.dumps(log_entry) + '\n')
-        except Exception as e:
+            with open(self.log_file, 'a', encoding='utf-8') as f:
+                f.write(json.dumps(entry) + '\n')
+        except OSError as e:
             logger.error(f"Fehler beim Message Logging: {e}")
-
-
-class DistributedTopicRegistry:
-    """Verteilte Registry der verfügbaren Topics"""
-
-    def __init__(self):
-        self.registry: Dict[str, TopicInfo] = {}
-        self.node_info: Dict[str, NodeInfo] = {}
-        self.lock = asyncio.Lock()
-
-    async def register_topic(self, topic: str, provider_peer_id: str,
-                             provider_node_id: str):
-        """Topic registrieren"""
-        async with self.lock:
-            key = f"{topic}:{provider_node_id}"
-            self.registry[key] = TopicInfo(
-                name=topic,
-                provider_peer_id=provider_peer_id,
-                provider_node_id=provider_node_id,
-                timestamp=datetime.now().timestamp()
-            )
-            logger.info(f"Topic registriert: {topic} von Node {provider_node_id}")
-
-    async def get_provider(self, topic: str) -> Optional[Tuple[str, str]]:
-        """Provider für Topic finden (peer_id, node_id)"""
-        async with self.lock:
-            for key, info in self.registry.items():
-                if info.name == topic:
-                    return (info.provider_peer_id, info.provider_node_id)
-            return None
-
-    async def get_all_topics(self) -> Dict[str, str]:
-        """Alle Topics und deren Provider (node_id)"""
-        async with self.lock:
-            return {info.name: info.provider_node_id
-                    for info in self.registry.values()}
 
 
 class LocalInterface:
     """Lokale Schnittstelle für externe Programme (UDP)"""
 
-    def __init__(self, node, port: int = 9000):
+    def __init__(self, node: 'PubSubNode', port: int = 9000):
         self.node = node
         self.port = port
-        self.sock = None
+        self.sock: socket.socket | None = None
 
-    async def start(self):
+    def start(self) -> None:
         """UDP Server starten"""
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(('127.0.0.1', self.port))
         self.sock.setblocking(False)
+        self.node.spawn(self._listen(self.sock))
         logger.info(f"Lokale Schnittstelle auf UDP {self.port} gestartet")
 
-        asyncio.create_task(self._listen())
+    def close(self) -> None:
+        if self.sock:
+            self.sock.close()
 
-    async def _listen(self):
+    async def _listen(self, sock: socket.socket) -> None:
         """Auf eingehende Befehle lauschen"""
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         while True:
             try:
-                data, addr = await loop.sock_recvfrom(self.sock, 4096)
-                asyncio.create_task(self._process_command(data, addr))
-            except Exception as e:
+                data, addr = await loop.sock_recvfrom(sock, 65536)
+                response = await self._process_command(data)
+                await loop.sock_sendto(sock, json.dumps(response).encode('utf-8'), addr)
+            except OSError as e:
                 logger.error(f"Fehler bei Schnittstelle: {e}")
                 await asyncio.sleep(0.1)
 
-    async def _process_command(self, data: bytes, addr):
+    async def _process_command(self, data: bytes) -> dict[str, Any]:
         """Befehl von externem Programm verarbeiten"""
         try:
-            msg = json.loads(data.decode('utf-8'))
-            cmd = msg.get('cmd')
-
+            msg = json.loads(data)
+            cmd = msg['cmd']
+            if cmd == 'list_topics':
+                return {'status': 'ok', 'topics': self.node.get_all_topics()}
             if cmd == 'publish':
-                topic = msg.get('topic')
-                payload = msg.get('payload', '').encode('utf-8')
-                await self.node.publish(topic, payload)
-                response = {'status': 'ok', 'cmd': 'publish'}
-
-            elif cmd == 'subscribe':
-                topic = msg.get('topic')
-                await self.node.subscribe(topic)
-                response = {'status': 'ok', 'cmd': 'subscribe'}
-
-            elif cmd == 'list_topics':
-                topics = await self.node.registry.get_all_topics()
-                response = {'status': 'ok', 'topics': topics}
-
-            else:
-                response = {'status': 'error', 'msg': 'Unbekannter Befehl'}
-
-            self.sock.sendto(json.dumps(response).encode('utf-8'), addr)
-        except Exception as e:
-            logger.error(f"Fehler beim Verarbeiten des Befehls: {e}")
-
-
-class MessageHandler:
-    """Handler für Nachrichten von anderen Nodes"""
-
-    def __init__(self, node):
-        self.node = node
-        self.subscribers: Dict[str, Set[str]] = {}  # topic -> set of node_ids
-
-    async def handle_stream(self, stream):
-        """Stream-Handler (wird implementiert wenn libp2p verwendet wird)"""
-        logger.info("Stream empfangen")
-        try:
-            while True:
-                try:
-                    data = await asyncio.wait_for(stream.read(4096), timeout=10.0)
-                    if not data:
-                        break
-                    await self._process_message(data)
-                except asyncio.TimeoutError:
-                    continue
-        except Exception as e:
-            logger.error(f"Fehler beim Lesen vom Stream: {e}")
-
-    async def _process_message(self, data: bytes):
-        """Nachricht verarbeiten (entschlüsseln und validieren)"""
-        try:
-            if len(data) < 7:
-                return
-
-            offset = 0
-            msg_type = data[offset]
-            offset += 1
-
-            node_id_len = struct.unpack('>H', data[offset:offset + 2])[0]
-            offset += 2
-
-            node_id = data[offset:offset + node_id_len].decode('utf-8')
-            offset += node_id_len
-
-            sig_len = struct.unpack('>I', data[offset:offset + 4])[0]
-            offset += 4
-
-            signature = data[offset:offset + sig_len]
-            offset += sig_len
-
-            encrypted_payload = data[offset:]
-
-            # Peer Info abrufen
-            peer = self.node.config.get_peer(node_id)
-            if not peer:
-                # Peer Auth Requests sind nicht verschlüsselt
-                if msg_type == 4:
-                    await self._handle_peer_auth(encrypted_payload, node_id)
-                # Peer Update ist auch unverschlüsselt (von bekannten Peers)
-                elif msg_type == 5:
-                    await self._handle_peer_update(encrypted_payload, node_id)
-                else:
-                    logger.warning(f"Unbekannter Node: {node_id}")
-                return
-
-            # Entschlüsseln (außer Peer Auth und Peer Updates)
-            if msg_type == 4 or msg_type == 5:
-                payload = encrypted_payload
-            else:
-                try:
-                    payload = self.node.crypto.decrypt_message(
-                        node_id,
-                        peer['public_key'],
-                        encrypted_payload
-                    )
-                except Exception as e:
-                    logger.error(f"Fehler beim Entschlüsseln von {node_id}: {e}")
-                    return
-
-            # Signatur verifizieren
-            if not self.node.crypto.verify_signature(peer['public_key'], payload, signature):
-                logger.error(f"Signatur ungültig für Message von {node_id}")
-                return
-
-            if msg_type == 1:
-                await self._handle_registry_update(payload, node_id, signature)
-            elif msg_type == 2:
-                await self._handle_topic_message(payload, node_id, signature)
-            elif msg_type == 3:
-                await self._handle_subscription(payload, node_id, signature)
-            elif msg_type == 4:
-                await self._handle_peer_auth(payload, node_id)
-            elif msg_type == 5:
-                await self._handle_peer_update(payload, node_id)
-        except Exception as e:
-            logger.error(f"Fehler beim Verarbeiten der Nachricht: {e}")
-
-    async def _handle_registry_update(self, payload: bytes, node_id: str, signature: bytes):
-        """Registry-Update verarbeiten"""
-        try:
-            peer = self.node.config.get_peer(node_id)
-            if not peer:
-                logger.warning(f"Unbekannter Node: {node_id}")
-                return
-
-            if not self.node.crypto.verify_signature(peer['public_key'], payload, signature):
-                logger.error(f"Signatur ungültig für Registry Update von {node_id}")
-                return
-
-            msg = json.loads(payload.decode('utf-8'))
-            topic = msg.get('topic')
-
-            if topic:
-                await self.node.registry.register_topic(topic, msg.get('peer_id'), node_id)
-        except Exception as e:
-            logger.error(f"Fehler beim Registry Update: {e}")
-
-    async def _handle_topic_message(self, payload: bytes, node_id: str, signature: bytes):
-        """Topic-Nachricht verarbeiten"""
-        try:
-            peer = self.node.config.get_peer(node_id)
-            if not peer:
-                logger.warning(f"Unbekannter Node: {node_id}")
-                return
-
-            if not self.node.crypto.verify_signature(peer['public_key'], payload, signature):
-                logger.error(f"Signatur ungültig für Message von {node_id}")
-                return
-
-            topic_len = struct.unpack('>H', payload[:2])[0]
-            topic = payload[2:2 + topic_len].decode('utf-8')
-            message_data = payload[2 + topic_len:]
-
-            await self.node.message_logger.log_message(
-                'received', topic, node_id, message_data,
-                signature.hex()[:64], True
-            )
-
-            await self.node._deliver_message(topic, message_data)
-        except Exception as e:
-            logger.error(f"Fehler beim Topic Message: {e}")
-
-    async def _handle_subscription(self, payload: bytes, node_id: str, signature: bytes):
-        """Subscription Request von Remote Node"""
-        try:
-            msg = json.loads(payload.decode('utf-8'))
-            topic = msg.get('topic')
-            action = msg.get('action')
-
-            if action == 'subscribe':
-                if topic not in self.subscribers:
-                    self.subscribers[topic] = set()
-                self.subscribers[topic].add(node_id)
-                logger.info(f"Node {node_id[:8]}... hat sich auf {topic} subscribiert")
-                logger.debug(f"Aktuelle Subscriber für {topic}: {len(self.subscribers.get(topic, set()))}")
-
-            elif action == 'unsubscribe':
-                if topic in self.subscribers:
-                    self.subscribers[topic].discard(node_id)
-                    logger.info(f"Node {node_id[:8]}... hat sich von {topic} abgemeldet")
-
-        except Exception as e:
-            logger.error(f"Fehler beim Subscription Handler: {e}")
-
-    async def _handle_peer_update(self, payload: bytes, node_id: str):
-        """Admin Peer Update (Add/Remove) vom Netzwerk"""
-        try:
-            msg = json.loads(payload.decode('utf-8'))
-            action = msg.get('action')  # 'add' oder 'remove'
-            target_node_id = msg.get('target_node_id')
-            target_public_key = msg.get('target_public_key')
-            admin_node_id = msg.get('admin_node_id')
-
-            if action == 'add':
-                logger.info(f"Admin {admin_node_id[:8]}... hat {target_node_id[:8]}... genehmigt")
-                self.node.config.add_peer(target_node_id, target_node_id, target_public_key)
-                logger.info(f"Node {target_node_id[:8]}... lokal akzeptiert")
-
-            elif action == 'remove':
-                logger.warning(f"Admin {admin_node_id[:8]}... hat {target_node_id[:8]}... entfernt")
-                if 'peers' in self.node.config.config and target_node_id in self.node.config.config['peers']:
-                    del self.node.config.config['peers'][target_node_id]
-                    self.node.config.save()
-                    logger.warning(f"Node {target_node_id[:8]}... lokal entfernt")
-
-        except Exception as e:
-            logger.error(f"Fehler beim Peer Update Handler: {e}")
-
-    async def _handle_peer_auth(self, payload: bytes, node_id: str):
-        """Neue Node-Authentifizierungsanfrage"""
-        try:
-            msg = json.loads(payload.decode('utf-8'))
-            new_node_id = msg.get('node_id')
-            public_key = msg.get('public_key')
-            peer_info = msg.get('peer_info')
-
-            logger.warning(f"Neue Node Authentifizierungsanfrage:")
-            logger.warning(f"  Node ID: {new_node_id}")
-            logger.warning(f"  Public Key: {public_key[:50]}...")
-
-            response = await self._prompt_user_auth(new_node_id, public_key)
-
-            if response:
-                self.node.config.add_peer(new_node_id, str(new_node_id), public_key)
-                logger.info(f"Node {new_node_id} authentifiziert und hinzugefügt")
-            else:
-                logger.warning(f"Node {new_node_id} abgelehnt")
-        except Exception as e:
-            logger.error(f"Fehler beim Peer Auth: {e}")
-
-    async def _prompt_user_auth(self, node_id: str, public_key: str) -> bool:
-        """Benutzer um Bestätigung fragen"""
-        loop = asyncio.get_event_loop()
-
-        def ask():
-            print("\n" + "=" * 60)
-            print("NEUE NODE AUTHENTIFIZIERUNG")
-            print("=" * 60)
-            print(f"Node ID: {node_id}")
-            print(f"Public Key:\n{public_key}")
-            response = input("\nNode akzeptieren? (j/n): ").strip().lower()
-            return response == 'j'
-
-        return await loop.run_in_executor(None, ask)
+                if not await self.node.publish(msg['topic'], msg['payload'].encode('utf-8')):
+                    return {'status': 'error', 'msg': 'Topic wird nicht angeboten'}
+                return {'status': 'ok', 'cmd': cmd}
+            if cmd == 'subscribe':
+                await self.node.subscribe(msg['topic'])
+                return {'status': 'ok', 'cmd': cmd}
+            return {'status': 'error', 'msg': 'Unbekannter Befehl'}
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            return {'status': 'error', 'msg': f'Ungültige Anfrage: {e!r}'}
 
 
 class DiscoveryService:
-    """UDP Multicast Discovery Service"""
+    """Findet andere Nodes im lokalen Netz per UDP-Multicast"""
 
-    def __init__(self, node, discovery_port: int = 5353):
+    def __init__(self, node: 'PubSubNode'):
         self.node = node
-        self.discovery_port = discovery_port
-        self.multicast_group = ('224.0.0.1', 5353)
-        self.discovery_sock = None
-        self.known_nodes: Dict[str, dict] = {}
+        self.sock: socket.socket | None = None
+        self.known_nodes: dict[str, KnownNode] = {}
 
-    async def start(self):
+    async def start(self) -> None:
         """Discovery Service starten"""
-        self.discovery_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.discovery_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(('', DISCOVERY_PORT))
+        self.sock.setblocking(False)
         try:
-            self.discovery_sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
-            self.discovery_sock.bind(('', self.discovery_port))
-
-            mreq = socket.inet_aton('224.0.0.1') + socket.inet_aton('0.0.0.0')
-            self.discovery_sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+            membership = socket.inet_aton(DISCOVERY_GROUP) + socket.inet_aton('0.0.0.0')
+            self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, membership)
         except OSError as e:
-            logger.warning(f"Multicast nicht verfügbar: {e}. Nutze Unicast stattdessen.")
+            logger.warning(f"Multicast nicht verfügbar, andere Nodes werden nicht gefunden: {e}")
 
-        self.discovery_sock.setblocking(False)
+        self.node.spawn(self._listen(self.sock))
+        self.node.spawn(self._announce_loop(self.sock))
 
-        asyncio.create_task(self._listen_for_discoveries())
-        asyncio.create_task(self._announce_self())
-        logger.info("Discovery Service gestartet")
+    def close(self) -> None:
+        if self.sock:
+            self.sock.close()
 
-    async def _announce_self(self):
-        """Eigenen Node periodisch ankündigen"""
+    def build_announcement(self) -> bytes:
+        """Signierte Ankündigung: [Public Key][Signatur][JSON]"""
+        body = json.dumps(
+            {
+                'port': self.node.port,
+                'topics': sorted(self.node.provided_topics),
+                'timestamp': time.time_ns(),
+            }
+        ).encode('utf-8')
+        crypto = self.node.crypto
+        signature = crypto.signing_key.sign(ANNOUNCE_CONTEXT + body).signature
+        return crypto.public_key + signature + body
+
+    async def _announce_loop(self, sock: socket.socket) -> None:
+        """Eigenen Node periodisch ankündigen und verschwundene Nodes vergessen"""
         while True:
-            await asyncio.sleep(5)
-
             try:
-                announcement = {
-                    'type': 'announce',
-                    'node_id': self.node.node_id,
-                    'port': self.node.port,
-                    'topics': list(self.node.provided_topics),
-                    'timestamp': datetime.now().timestamp(),
-                    'public_key': self.node.crypto.get_public_key_pem()
-                }
+                sock.sendto(self.build_announcement(), (DISCOVERY_GROUP, DISCOVERY_PORT))
+            except OSError as e:
+                logger.warning(f"Ankündigung fehlgeschlagen: {e}")
+            self.remove_expired()
+            await asyncio.sleep(ANNOUNCE_INTERVAL)
 
-                msg = json.dumps(announcement).encode('utf-8')
-                signature = self.node.crypto.sign_message(msg)
+    def remove_expired(self) -> None:
+        limit = time.monotonic() - NODE_TIMEOUT
+        for node_id in [n for n, info in self.known_nodes.items() if info.last_seen < limit]:
+            del self.known_nodes[node_id]
+            logger.info(f"Node nicht mehr erreichbar: {node_id[:8]}...")
 
-                # Multicast Announcement
-                try:
-                    payload = struct.pack('>I', len(signature)) + signature + msg
-                    self.discovery_sock.sendto(payload, self.multicast_group)
-                except:
-                    pass
-
-                # Unicast an bekannte Nodes
-                for node_info in self.known_nodes.values():
-                    try:
-                        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                        sock.sendto(payload, (node_info['ip'], node_info['port']))
-                        sock.close()
-                    except:
-                        pass
-
-                logger.debug(f"Ankündigung gesendet: {len(self.node.provided_topics)} Topics")
-
-            except Exception as e:
-                logger.error(f"Fehler bei Ankündigung: {e}")
-
-    async def _listen_for_discoveries(self):
+    async def _listen(self, sock: socket.socket) -> None:
         """Auf Node Ankündigungen lauschen"""
-        loop = asyncio.get_event_loop()
-
+        loop = asyncio.get_running_loop()
         while True:
             try:
-                data, addr = await loop.sock_recvfrom(self.discovery_sock, 4096)
-                await self._process_discovery(data, addr)
-            except BlockingIOError:
-                await asyncio.sleep(0.1)
-            except Exception as e:
+                data, addr = await loop.sock_recvfrom(sock, 65536)
+                self.process_announcement(data, addr[0])
+            except ProtocolError as e:
+                logger.debug(f"Ankündigung verworfen: {e}")
+            except OSError as e:
                 logger.error(f"Discovery Fehler: {e}")
                 await asyncio.sleep(0.1)
 
-    async def _process_discovery(self, data: bytes, addr):
-        """Discovery Nachricht verarbeiten"""
+    def process_announcement(self, data: bytes, ip: str) -> None:
+        """Ankündigung prüfen und Node merken"""
+        public_key = data[:KEY_SIZE]
+        signature = data[KEY_SIZE : KEY_SIZE + SIGNATURE_SIZE]
+        body = data[KEY_SIZE + SIGNATURE_SIZE :]
+        if public_key == self.node.crypto.public_key:
+            return
         try:
-            if len(data) < 4:
-                return
+            VerifyKey(public_key).verify(ANNOUNCE_CONTEXT + body, signature)
+            msg = json.loads(body)
+            port, topics, timestamp = msg['port'], msg['topics'], msg['timestamp']
+            if not (
+                isinstance(port, int)
+                and 0 < port < 65536
+                and isinstance(timestamp, int)
+                and isinstance(topics, list)
+                and all(isinstance(topic, str) for topic in topics)
+            ):
+                raise ValueError("falsche Feldtypen")
+        except (CryptoError, ValueError, TypeError, KeyError) as e:
+            raise ProtocolError(f"Ungültige Ankündigung: {e}") from e
 
-            sig_len = struct.unpack('>I', data[:4])[0]
-            if len(data) < 4 + sig_len:
-                return
-
-            signature = data[4:4 + sig_len]
-            msg_data = data[4 + sig_len:]
-
-            msg = json.loads(msg_data.decode('utf-8'))
-            node_id = msg.get('node_id')
-
-            if node_id == self.node.node_id:
-                return  # Ignoriere eigene Ankündigungen
-
-            # Signatur verifizieren
-            public_key_pem = msg.get('public_key')
-            if not self.node.crypto.verify_signature(public_key_pem, msg_data, signature):
-                logger.warning(f"Ungültige Signatur von {node_id}")
-                return
-
-            # Node speichern
-            self.known_nodes[node_id] = {
-                'node_id': node_id,
-                'ip': addr[0],
-                'port': msg.get('port'),
-                'topics': msg.get('topics', []),
-                'last_seen': msg.get('timestamp'),
-                'public_key': public_key_pem
-            }
-
-            logger.info(f"Node entdeckt: {node_id[:8]}... mit {len(msg.get('topics', []))} Topics")
-
-            # Topics in Registry eintragen
-            for topic in msg.get('topics', []):
-                await self.node.registry.register_topic(topic, node_id, node_id)
-
-            # Pending Topics prüfen
-            await self.node._check_pending_topics()
-
-        except Exception as e:
-            logger.error(f"Fehler beim Discovery Processing: {e}")
-
-
-class NodeConnectionPool:
-    """Verwaltet Verbindungen zu anderen Nodes"""
-
-    def __init__(self, node):
-        self.node = node
-        self.connections: Dict[str, 'NodeConnection'] = {}
-        self.lock = asyncio.Lock()
-
-    async def get_or_create_connection(self, node_id: str, node_info: dict) -> 'NodeConnection':
-        """Verbindung zu Node erstellen oder wiederverwenden"""
-        async with self.lock:
-            if node_id not in self.connections:
-                conn = NodeConnection(self.node, node_id, node_info)
-                self.connections[node_id] = conn
-                await conn.connect()
-            return self.connections[node_id]
-
-    async def send_to_node(self, node_id: str, msg_type: int, payload: bytes, node_info: dict):
-        """Nachricht zu Node senden"""
-        try:
-            conn = await self.get_or_create_connection(node_id, node_info)
-            await conn.send_message(msg_type, payload)
-        except Exception as e:
-            logger.error(f"Fehler beim Senden an {node_id}: {e}")
+        node_id = public_key.hex()
+        known = self.known_nodes.get(node_id)
+        if not is_fresh(timestamp) or (known and timestamp <= known.timestamp):
+            raise ProtocolError("Ankündigung ist veraltet")
+        self.known_nodes[node_id] = KnownNode(ip, port, topics, timestamp, time.monotonic())
+        if known is None:
+            logger.info(f"Node entdeckt: {node_id[:8]}... mit {len(topics)} Topics")
+        if known is None or known.topics != topics:
+            self.node.spawn(self.node.refresh_subscriptions())
 
 
 class NodeConnection:
-    """Verbindung zu einem anderen Node"""
+    """Ausgehende TCP-Verbindung zu einem anderen Node"""
 
-    def __init__(self, node, peer_node_id: str, peer_info: dict):
+    def __init__(self, node: 'PubSubNode', peer_id: str):
         self.node = node
-        self.peer_node_id = peer_node_id
-        self.peer_info = peer_info
-        self.reader = None
-        self.writer = None
+        self.peer_id = peer_id
+        self.address: tuple[str, int] | None = None
+        self.writer: asyncio.StreamWriter | None = None
+        self.lock = asyncio.Lock()
 
-    async def connect(self):
-        """Zu Remote Node verbinden"""
+    async def send(self, msg_type: MessageType, payload: bytes) -> bool:
+        """Nachricht senden, bei Bedarf vorher (neu) verbinden"""
+        info = self.node.discovery_service.known_nodes.get(self.peer_id)
+        if info is None:
+            logger.warning(f"Node {self.peer_id[:8]}... ist nicht erreichbar")
+            return False
+        async with self.lock:
+            try:
+                if self.writer is None or self.address != (info.ip, info.port):
+                    await self._connect((info.ip, info.port))
+                assert self.writer is not None
+                # Erst hier versiegeln, damit die Sequenznummern in Sendereihenfolge steigen
+                sealed = self.node.crypto.seal(self.peer_id, msg_type, payload)
+                if len(sealed) > MAX_FRAME_SIZE:
+                    logger.error(f"Nachricht zu groß: {len(sealed)} Bytes")
+                    return False
+                self.writer.write(len(sealed).to_bytes(4) + sealed)
+                await asyncio.wait_for(self.writer.drain(), CONNECT_TIMEOUT)
+                return True
+            except (OSError, TimeoutError) as e:
+                logger.error(f"Fehler beim Senden an {self.peer_id[:8]}...: {e!r}")
+                self.close()
+                return False
+
+    async def _connect(self, address: tuple[str, int]) -> None:
+        self.close()
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(*address), CONNECT_TIMEOUT)
+        self.address, self.writer = address, writer
+        self.node.spawn(self._watch(reader, writer))
+        logger.info(f"Verbunden mit Node {self.peer_id[:8]}... auf {address[0]}:{address[1]}")
+
+    async def _watch(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Erkennen, dass die Gegenseite die Verbindung schließt. Sie sendet hier nie Daten."""
         try:
-            ip = self.peer_info.get('ip')
-            port = self.peer_info.get('port', 10000)
-
-            self.reader, self.writer = await asyncio.open_connection(ip, port)
-            logger.info(f"Verbunden mit Node {self.peer_node_id[:8]}... auf {ip}:{port}")
-
-            asyncio.create_task(self._listen())
-        except Exception as e:
-            logger.error(f"Fehler beim Verbinden zu {self.peer_node_id}: {e}")
-
-    async def send_message(self, msg_type: int, payload: bytes):
-        """Nachricht senden (verschlüsselt)"""
-        if not self.writer:
-            await self.connect()
-
-        try:
-            # Nachricht signieren
-            signature = self.node.crypto.sign_message(payload)
-            node_id_bytes = self.node.node_id.encode('utf-8')
-
-            # Unverschlüsseltes Format für Signatur
-            plain_msg = (struct.pack('>B', msg_type) +
-                         struct.pack('>H', len(node_id_bytes)) + node_id_bytes +
-                         struct.pack('>I', len(signature)) + signature +
-                         payload)
-
-            # Peer Public Key abrufen
-            peer_info = self.node.config.get_peer(self.peer_node_id)
-            if not peer_info:
-                logger.warning(f"Peer {self.peer_node_id} nicht konfiguriert")
-                return
-
-            peer_public_key = peer_info['public_key']
-
-            # Verschlüsseln (außer msg_type, node_id und Signatur)
-            payload_to_encrypt = payload
-            encrypted_payload = self.node.crypto.encrypt_message(
-                self.peer_node_id,
-                peer_public_key,
-                payload_to_encrypt
-            )
-
-            # Finales Format: [unencrypted_header][encrypted_payload]
-            encrypted_msg = (struct.pack('>B', msg_type) +
-                             struct.pack('>H', len(node_id_bytes)) + node_id_bytes +
-                             struct.pack('>I', len(signature)) + signature +
-                             encrypted_payload)
-
-            self.writer.write(encrypted_msg)
-            await self.writer.drain()
-
-            logger.debug(f"Verschlüsselte Nachricht an {self.peer_node_id[:8]}... gesendet")
-        except Exception as e:
-            logger.error(f"Fehler beim Nachrichtensenden: {e}")
-            self.writer = None
-
-    async def _listen(self):
-        """Auf Nachrichten von Remote Node lauschen"""
-        try:
-            while True:
-                data = await self.reader.readexactly(4096)
-                if not data:
-                    break
-                await self.node.message_handler._process_message(data)
-        except asyncio.IncompleteReadError:
+            await reader.read(1)
+        except OSError:
             pass
-        except Exception as e:
-            logger.debug(f"Connection zu {self.peer_node_id} geschlossen: {e}")
-
-
-class NetworkServer:
-    """TCP Server für eingehende Verbindungen"""
-
-    def __init__(self, node, port: int = 10000):
-        self.node = node
-        self.port = port
-        self.server = None
-
-    async def start(self):
-        """Server starten"""
-        try:
-            self.server = await asyncio.start_server(
-                self._handle_client,
-                '0.0.0.0',
-                self.port
-            )
-
-            async with self.server:
-                logger.info(f"Network Server auf Port {self.port} gestartet")
-                await self.server.serve_forever()
-        except Exception as e:
-            logger.error(f"Fehler beim Starten des Network Servers: {e}")
-
-    async def _handle_client(self, reader, writer):
-        """Eingehende Client-Verbindung bearbeiten"""
-        try:
-            while True:
-                data = await reader.readexactly(4096)
-                if not data:
-                    break
-                await self.node.message_handler._process_message(data)
-        except asyncio.IncompleteReadError:
-            pass
-        except Exception as e:
-            logger.debug(f"Client Fehler: {e}")
         finally:
             writer.close()
-            await writer.wait_closed()
+            if self.writer is writer:
+                self.writer = None
+
+    def close(self) -> None:
+        if self.writer:
+            self.writer.close()
+            self.writer = None
 
 
 class PubSubNode:
     """Hauptknoten mit Publish-Subscribe Funktionalität"""
 
-    def __init__(self, port: int = 10000, local_port: int = 9000,
-                 config_path: str = "config.json"):
+    def __init__(self, port: int = 10000, local_port: int = 9000, config_path: str = "config.json"):
         self.port = port
-        self.local_port = local_port
-
         self.config = ConfigManager(config_path)
-        self.node_id = self.config.get_node_id()
-        self.crypto = CryptoManager(self.config)
+        self.node_id = self.config.node_id
+        self.crypto = CryptoManager(self.config.signing_key)
         self.message_logger = MessageLogger()
-
-        self.registry = DistributedTopicRegistry()
         self.local_interface = LocalInterface(self, local_port)
         self.discovery_service = DiscoveryService(self)
-        self.connection_pool = NodeConnectionPool(self)
-        self.network_server = NetworkServer(self, port)
 
-        self.provided_topics: Set[str] = set()
-        self.subscribed_topics: Set[str] = set()
-        self.message_callbacks: Dict[str, List[Callable]] = {}
+        self.provided_topics: set[str] = set()
+        self.subscribed_topics: set[str] = set()
+        self.message_callbacks: dict[str, list[MessageCallback]] = {}
+        self.subscribers: dict[str, dict[str, float]] = {}  # Topic -> Node ID -> Zeitpunkt
+        self.peer_requests: list[str] = []  # Node IDs, die auf eine Entscheidung warten
 
-        self.topic_search_interval = 5
-        self.pending_topics: Set[str] = set()
+        self._connections: dict[str, NodeConnection] = {}
+        self._server: asyncio.Server | None = None
+        # asyncio hält nur schwache Referenzen auf Tasks, daher hier festhalten
+        self._tasks: set[asyncio.Task[Any]] = set()
 
-        self.message_handler = MessageHandler(self)
-        self.reconnect_attempts: Dict[str, int] = {}
-        self.max_reconnect_attempts = 5
+    def spawn(self, coro: Coroutine[Any, Any, Any]) -> None:
+        """Hintergrund-Task starten, der mit dem Node endet"""
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._task_done)
 
-        logger.info(f"Node ID: {self.node_id}")
+    def _task_done(self, task: asyncio.Task[Any]) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()):
+            logger.error("Hintergrund-Task abgebrochen", exc_info=error)
 
-    async def start(self):
-        """Node starten und initialisieren"""
+    # --- Lebenszyklus ---
+
+    async def start(self) -> None:
+        """Node starten. Wirft OSError, wenn ein Port belegt ist."""
         try:
-            logger.info("Starte PubSub Node...")
-
-            # Network Server starten
-            asyncio.create_task(self.network_server.start())
-
-            # Discovery Service starten
+            self._server = await asyncio.start_server(self._handle_client, '0.0.0.0', self.port)
+            self.port = self._server.sockets[0].getsockname()[1]
+            self.local_interface.start()
             await self.discovery_service.start()
-
-            # Lokale Schnittstelle starten
-            await self.local_interface.start()
-
-            # Background Tasks
-            asyncio.create_task(self._periodic_topic_search())
-            asyncio.create_task(self._distribute_topics())
-
-            logger.info("Node vollständig initialisiert")
-
-        except Exception as e:
-            logger.error(f"Fehler beim Starten des Nodes: {e}")
+            self.spawn(self._subscription_loop())
+        except BaseException:
+            await self.stop()
             raise
+        logger.info(f"Node {self.node_id[:8]}... läuft auf TCP-Port {self.port}")
 
-    async def provide_topic(self, topic: str):
-        """Topic anbieten"""
-        if topic in self.provided_topics:
-            logger.warning(f"Topic {topic} wird bereits angeboten")
-            return
+    async def stop(self) -> None:
+        """Verbindungen schließen, Tasks beenden und Ports freigeben"""
+        if self._server:
+            self._server.close()
+        for connection in self._connections.values():
+            connection.close()
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self.local_interface.close()
+        self.discovery_service.close()
 
+    # --- Peers ---
+
+    async def request_peer(self, node_id: str) -> bool:
+        """Node vertrauen und ihn bitten, auch uns zu vertrauen"""
+        self.accept_peer(node_id)
+        return await self._send(node_id, MessageType.PEER_REQUEST, b'')
+
+    def accept_peer(self, node_id: str) -> None:
+        """Node als vertrauenswürdig aufnehmen"""
+        if node_id == self.node_id:
+            raise ValueError("Ein Node kann nicht sein eigener Peer sein")
+        self.config.add_peer(node_id)
+        self.reject_peer(node_id)  # Anfrage ist damit erledigt
+
+    def reject_peer(self, node_id: str) -> None:
+        """Offene Anfrage verwerfen"""
+        if node_id in self.peer_requests:
+            self.peer_requests.remove(node_id)
+
+    def remove_peer(self, node_id: str) -> None:
+        """Node das Vertrauen entziehen. Gilt nur für diesen Node."""
+        self.config.remove_peer(node_id)
+        for nodes in self.subscribers.values():
+            nodes.pop(node_id, None)
+        if connection := self._connections.pop(node_id, None):
+            connection.close()
+
+    # --- Topics ---
+
+    async def provide_topic(self, topic: str) -> None:
+        """Topic anbieten. Andere Nodes erfahren es mit der nächsten Ankündigung."""
         self.provided_topics.add(topic)
-        await self.registry.register_topic(topic, self.node_id, self.node_id)
 
-        # An alle bekannten Nodes verteilen
-        await self._distribute_topic(topic)
-
-        logger.info(f"Biete Topic an: {topic}")
-
-    async def subscribe(self, topic: str, callback: Callable = None):
-        """Auf Topic subscriben (lokal oder remote)"""
-        # Callback registrieren (von lokalem Programm)
-        if callback:
-            if topic not in self.message_callbacks:
-                self.message_callbacks[topic] = []
-            self.message_callbacks[topic].append(callback)
-
-        # Wenn bereits subscribiert, fertig
-        if topic in self.subscribed_topics:
-            return
-
-        # Prüfe ob Topic lokal angeboten wird
-        if topic in self.provided_topics:
-            logger.info(f"Topic {topic} wird lokal angeboten")
+    async def subscribe(self, topic: str, callback: MessageCallback | None = None) -> None:
+        """Topic abonnieren, auch wenn es noch niemand anbietet"""
+        if callback is not None:
+            self.message_callbacks.setdefault(topic, []).append(callback)
+        if topic not in self.subscribed_topics:
             self.subscribed_topics.add(topic)
-            return
+            await self.refresh_subscriptions()
 
-        # Suche nach Remote Provider
-        provider = await self.registry.get_provider(topic)
-
-        if provider is None:
-            logger.info(f"Kein Provider für {topic} gefunden. Werde periodisch suchen.")
-            self.pending_topics.add(topic)
-        else:
-            await self._do_subscribe(topic, provider[1])
-
-    async def _do_subscribe(self, topic: str, provider_node_id: str):
-        """Remote Topic subscriben (nur wenn lokal jemand abonniert hat)"""
-        if topic in self.subscribed_topics:
-            return
-
-        self.subscribed_topics.add(topic)
-        logger.info(f"Subscribiert auf Remote-Topic {topic} vom Node {provider_node_id[:8]}...")
-
-        # Benachrichtige Remote Node dass wir subscribiert haben
-        await self._notify_subscription(topic, provider_node_id)
-
-    async def publish(self, topic: str, payload: bytes):
-        """Nachricht publishen"""
+    async def publish(self, topic: str, payload: bytes) -> bool:
+        """An alle Abonnenten senden. False, wenn der Node das Topic nicht anbietet."""
         if topic not in self.provided_topics:
             logger.warning(f"Topic {topic} nicht angeboten")
-            return
+            return False
+        self.message_logger.log_message('sent', topic, self.node_id, payload)
+        message = encode_topic_message(topic, payload)
+        limit = time.monotonic() - SUBSCRIPTION_TIMEOUT
+        receivers = [n for n, seen in self.subscribers.get(topic, {}).items() if seen >= limit]
+        await asyncio.gather(
+            *(self._send(node_id, MessageType.TOPIC_MESSAGE, message) for node_id in receivers)
+        )
+        if topic in self.subscribed_topics:
+            await self._deliver_message(topic, payload)
+        return True
 
-        try:
-            signature = self.crypto.sign_message(payload)
+    def get_providers(self, topic: str) -> list[str]:
+        """Vertrauenswürdige Nodes, die das Topic gerade anbieten"""
+        providers = [self.node_id] if topic in self.provided_topics else []
+        for node_id, info in self.discovery_service.known_nodes.items():
+            if topic in info.topics and node_id in self.config.peers:
+                providers.append(node_id)
+        return providers
 
-            # Format: [topic_len:2][topic:var][payload:var]
-            msg_data = struct.pack('>H', len(topic)) + topic.encode() + payload
+    def get_all_topics(self) -> dict[str, list[str]]:
+        """Alle bekannten Topics und die Node IDs ihrer Anbieter, auch nicht vertrauter"""
+        topics: dict[str, list[str]] = {topic: [self.node_id] for topic in self.provided_topics}
+        for node_id, info in self.discovery_service.known_nodes.items():
+            for topic in info.topics:
+                topics.setdefault(topic, []).append(node_id)
+        return topics
 
-            await self.message_logger.log_message(
-                'sent', topic, self.node_id, payload,
-                signature.hex()[:64], True
+    async def refresh_subscriptions(self) -> None:
+        """Abos bei allen vertrauten Anbietern erneuern"""
+        wanted: dict[str, list[str]] = {}
+        for topic in self.subscribed_topics:
+            for node_id in self.get_providers(topic):
+                if node_id != self.node_id:
+                    wanted.setdefault(node_id, []).append(topic)
+        await asyncio.gather(
+            *(
+                self._send(node_id, MessageType.SUBSCRIBE, json.dumps(topics).encode('utf-8'))
+                for node_id, topics in wanted.items()
             )
+        )
 
-            # An alle Subscriber verteilen
-            await self._distribute_message(topic, msg_data)
-
-            logger.info(f"Publishe auf {topic}: {len(payload)} bytes")
-        except Exception as e:
-            logger.error(f"Fehler beim Publishen: {e}")
-
-    async def _deliver_message(self, topic: str, payload: bytes):
-        """Nachricht an Callbacks delivern"""
-        if topic in self.message_callbacks:
-            for callback in self.message_callbacks[topic]:
-                try:
-                    await callback(topic, payload)
-                except Exception as e:
-                    logger.error(f"Fehler in Callback für {topic}: {e}")
-
-    async def _distribute_topic(self, topic: str):
-        """Topic an alle bekannten Nodes verteilen"""
-        payload = json.dumps({
-            'topic': topic,
-            'node_id': self.node_id,
-            'port': self.port
-        }).encode('utf-8')
-
-        for node_id, node_info in self.discovery_service.known_nodes.items():
-            try:
-                await self.connection_pool.send_to_node(node_id, 1, payload, node_info)
-            except:
-                pass
-
-    async def _distribute_message(self, topic: str, msg_data: bytes):
-        """Nachricht an alle Subscriber verteilen"""
-        for node_id, node_info in self.discovery_service.known_nodes.items():
-            try:
-                await self.connection_pool.send_to_node(node_id, 2, msg_data, node_info)
-            except:
-                pass
-
-    async def _notify_subscription(self, topic: str, provider_node_id: str):
-        """Benachrichtige Provider Node dass wir subscribiert haben"""
-        payload = json.dumps({
-            'topic': topic,
-            'node_id': self.node_id,
-            'port': self.port,
-            'action': 'subscribe'
-        }).encode('utf-8')
-
-        if provider_node_id in self.discovery_service.known_nodes:
-            node_info = self.discovery_service.known_nodes[provider_node_id]
-            try:
-                await self.connection_pool.send_to_node(provider_node_id, 3, payload, node_info)
-                logger.info(f"Subscription Benachrichtigung an {provider_node_id[:8]}... gesendet")
-            except Exception as e:
-                logger.error(f"Fehler beim Senden der Subscription: {e}")
-
-    async def _distribute_topics(self):
-        """Periodisch Topics an Netzwerk verteilen"""
+    async def _subscription_loop(self) -> None:
         while True:
-            await asyncio.sleep(10)
+            await asyncio.sleep(SUBSCRIBE_INTERVAL)
+            await self.refresh_subscriptions()
 
-            for topic in self.provided_topics:
-                await self._distribute_topic(topic)
-
-    async def _check_pending_topics(self):
-        """Prüfe ob Pending Topics jetzt verfügbar sind"""
-        topics_to_remove = set()
-        for topic in self.pending_topics:
-            provider = await self.registry.get_provider(topic)
-            if provider:
-                await self._do_subscribe(topic, provider[1])
-                topics_to_remove.add(topic)
-
-        self.pending_topics -= topics_to_remove
-
-    async def _periodic_topic_search(self):
-        """Periodisch nach neuen Providern suchen"""
-        while True:
-            await asyncio.sleep(self.topic_search_interval)
-            await self._check_pending_topics()
-
-    async def _periodic_reconnect(self):
-        """Periodisch Reconnect versuchen"""
-        while True:
-            await asyncio.sleep(30)
-
+    async def _deliver_message(self, topic: str, payload: bytes) -> None:
+        """Nachricht an Callbacks weitergeben"""
+        for callback in self.message_callbacks.get(topic, []):
             try:
-                for node_id, peer_info in self.config.get_all_peers().items():
-                    if node_id not in self.reconnect_attempts:
-                        self.reconnect_attempts[node_id] = 0
+                await callback(topic, payload)
+            except Exception:  # fremder Code darf den Node nicht stoppen
+                logger.exception(f"Fehler in Callback für {topic}")
 
-                    if self.reconnect_attempts.get(node_id, 0) < self.max_reconnect_attempts:
-                        logger.debug(f"Versuche Reconnect zu Node {node_id}")
-            except Exception as e:
-                logger.error(f"Fehler in Reconnect: {e}")
+    # --- Netzwerk ---
 
-    @property
-    def peer_connections(self):
-        """Kompatibilität"""
-        return {}
+    async def _send(self, node_id: str, msg_type: MessageType, payload: bytes) -> bool:
+        connection = self._connections.setdefault(node_id, NodeConnection(self, node_id))
+        return await connection.send(msg_type, payload)
+
+    async def _handle_client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        """Eingehende Verbindung. Der erste ungültige Frame beendet sie."""
+        task = asyncio.current_task()
+        assert task is not None
+        self._tasks.add(task)
+        try:
+            while True:
+                await self.process_message(await read_frame(reader))
+        except (asyncio.IncompleteReadError, OSError):
+            pass  # Gegenseite hat die Verbindung beendet
+        except ProtocolError as e:
+            logger.warning(f"Verbindung getrennt: {e}")
+        except asyncio.CancelledError:
+            pass  # stop() wurde aufgerufen
+        finally:
+            self._tasks.discard(task)
+            writer.close()
+
+    def _is_allowed(self, sender_id: str, msg_type: MessageType) -> bool:
+        """Fremde dürfen nur anfragen, ob sie Peer werden können"""
+        if sender_id in self.config.peers:
+            return True
+        return msg_type is MessageType.PEER_REQUEST and (
+            sender_id in self.peer_requests or len(self.peer_requests) < MAX_PEER_REQUESTS
+        )
+
+    async def process_message(self, sealed: bytes) -> None:
+        """Nachricht prüfen und verarbeiten"""
+        sender_id, msg_type, payload = self.crypto.open(sealed, self._is_allowed)
+        try:
+            match msg_type:
+                case MessageType.TOPIC_MESSAGE:
+                    topic, data = decode_topic_message(payload)
+                    if topic in self.subscribed_topics:
+                        self.message_logger.log_message('received', topic, sender_id, data)
+                        await self._deliver_message(topic, data)
+                case MessageType.SUBSCRIBE:
+                    for topic in json.loads(payload):
+                        if topic in self.provided_topics:
+                            self.subscribers.setdefault(topic, {})[sender_id] = time.monotonic()
+                case MessageType.PEER_REQUEST:
+                    if sender_id not in self.config.peers and sender_id not in self.peer_requests:
+                        self.peer_requests.append(sender_id)
+                        logger.warning(f"Neue Peer-Anfrage: {sender_id}")
+        except (ValueError, TypeError, struct.error) as e:
+            raise ProtocolError(f"Ungültiger Inhalt von {sender_id[:8]}...: {e}") from e
 
 
-async def main():
+async def main() -> None:
     """Beispiel: Node starten"""
-
-    node1 = PubSubNode(port=10000, local_port=9000, config_path="config_node1.json")
-    await node1.start()
-    await node1.provide_topic("sensor_data")
-
-    logger.info(f"Node 1 gestartet - ID: {node1.node_id}")
-
+    logging.basicConfig(
+        level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    )
+    node = PubSubNode(port=10000, local_port=9000, config_path="config_node1.json")
+    await node.start()
     try:
-        while True:
-            await asyncio.sleep(1)
-    except KeyboardInterrupt:
-        logger.info("Shutdown...")
+        await node.provide_topic("sensor_data")
+        await asyncio.Event().wait()
+    finally:
+        await node.stop()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    with contextlib.suppress(KeyboardInterrupt):
+        asyncio.run(main())
