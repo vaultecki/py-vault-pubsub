@@ -171,8 +171,76 @@ async def test_local_udp_interface(make_node):
         assert (await call(publish % b"temp"))["status"] == "ok"
         assert (await call(publish % b"fremd"))["status"] == "error"
         assert (await call(b'{"cmd": "subscribe", "topic": "x"}'))["status"] == "ok"
-        for invalid in (b"kein json", b"[]", b'{"cmd": "publish"}', b'{"cmd": "?"}'):
+        for invalid in (
+            b"kein json",
+            b"[]",
+            b'{"cmd": "publish"}',
+            b'{"cmd": "subscribe", "topic": 1}',
+            b'{"cmd": "?"}',
+        ):
             assert (await call(invalid))["status"] == "error"
+
+
+class UdpClient:
+    """Externes Programm an der lokalen Schnittstelle"""
+
+    def __init__(self, sock):
+        self.socket = sock
+
+    async def receive(self):
+        loop = asyncio.get_running_loop()
+        return json.loads(await asyncio.wait_for(loop.sock_recv(self.socket, 65536), 2))
+
+    async def call(self, node, **message):
+        address = node.local_interface.sock.getsockname()
+        self.socket.sendto(json.dumps(message).encode(), address)
+        return await self.receive()
+
+
+@pytest.fixture
+def udp_client():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.setblocking(False)
+        yield UdpClient(sock)
+
+
+async def test_external_program_receives_messages(make_node, udp_client):
+    a, b, _received = await connected_pair(make_node, "temp")
+    answer = await udp_client.call(b, cmd="subscribe", topic="temp")
+    assert answer == {"status": "ok", "cmd": "subscribe", "expires_in": 60}
+    message = {"event": "message", "topic": "temp", "source": a.node_id}
+
+    await a.publish("temp", "4 °C".encode())
+    assert await udp_client.receive() == message | {"payload": "4 °C"}
+    await a.publish("temp", b"\xff\x00")
+    assert await udp_client.receive() == message | {"payload_base64": "/wA="}
+    await a.publish("temp", b"x" * 70000)
+    too_big = await udp_client.receive()
+    assert too_big["size"] == 70000
+    assert "payload" not in too_big
+
+
+async def test_external_program_can_unsubscribe(make_node, udp_client):
+    a, b, received = await connected_pair(make_node, "temp")
+    await udp_client.call(b, cmd="subscribe", topic="temp")
+    await udp_client.call(b, cmd="unsubscribe", topic="temp")
+    await a.publish("temp", b"1")
+    await wait_for(lambda: received)
+    with pytest.raises(BlockingIOError):
+        udp_client.socket.recv(1)
+
+
+async def test_external_subscription_expires(make_node, udp_client, monkeypatch):
+    node = make_node("a")
+    await node.start()
+    await node.provide_topic("temp")
+    monkeypatch.setattr(node_module, "LOCAL_SUBSCRIPTION_TIMEOUT", 0)
+    await udp_client.call(node, cmd="subscribe", topic="temp")
+    await node.publish("temp", b"1")
+    assert node.local_interface.clients == {}
+    with pytest.raises(BlockingIOError):
+        udp_client.socket.recv(1)
 
 
 def test_config_is_private_and_stable(tmp_path):

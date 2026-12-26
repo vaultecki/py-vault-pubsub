@@ -89,16 +89,30 @@ Mehrere Nodes auf einem Rechner brauchen jeweils eigene Werte für `port`, `loca
 
 ### Aus anderen Programmen
 
-Ein laufender Node nimmt JSON-Befehle per UDP auf `127.0.0.1:9000` entgegen:
+Ein laufender Node nimmt JSON-Befehle per UDP auf `127.0.0.1:9000` entgegen. So empfängt ein beliebiges
+Programm Nachrichten:
 
 ```python
 import json
 import socket
+import time
+
+NODE = ("127.0.0.1", 9000)
+subscribe = json.dumps({"cmd": "subscribe", "topic": "sensor_data"}).encode()
 
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-    sock.settimeout(2)
-    sock.sendto(json.dumps({"cmd": "list_topics"}).encode(), ("127.0.0.1", 9000))
-    print(json.loads(sock.recv(4096)))
+    sock.settimeout(5)
+    renew_at = 0.0
+    while True:
+        if time.monotonic() >= renew_at:  # Abo läuft nach 60 Sekunden ab
+            sock.sendto(subscribe, NODE)
+            renew_at = time.monotonic() + 20
+        try:
+            message = json.loads(sock.recv(65536))
+        except TimeoutError:
+            continue
+        if message.get("event") == "message":
+            print(message["topic"], message.get("payload"))
 ```
 
 Alle Befehle beschreibt die [Protokolldokumentation](doc/protokoll.md#lokale-udp-schnittstelle).

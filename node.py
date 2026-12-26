@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import contextlib
 import hashlib
 import json
@@ -31,6 +32,10 @@ NODE_TIMEOUT = 30
 
 SUBSCRIBE_INTERVAL = 5
 SUBSCRIPTION_TIMEOUT = 30
+
+# Externe Programme müssen ihr Abo in dieser Zeit erneuern
+LOCAL_SUBSCRIPTION_TIMEOUT = 60
+MAX_UDP_PAYLOAD = 65507
 
 # So weit dürfen die Uhren zweier Nodes höchstens auseinanderliegen
 MAX_CLOCK_SKEW = 120
@@ -261,6 +266,20 @@ class MessageLogger:
             logger.error(f"Fehler beim Message Logging: {e}")
 
 
+def encode_local_message(topic: str, payload: bytes, source_id: str) -> bytes:
+    """Nachricht für externe Programme als JSON, Binärdaten als Base64"""
+    message: dict[str, Any] = {'event': 'message', 'topic': topic, 'source': source_id}
+    try:
+        content = {'payload': payload.decode('utf-8')}
+    except UnicodeDecodeError:
+        content = {'payload_base64': base64.b64encode(payload).decode('ascii')}
+    data = json.dumps(message | content).encode('utf-8')
+    if len(data) > MAX_UDP_PAYLOAD:
+        error = {'error': 'Nachricht zu groß für UDP', 'size': len(payload)}
+        data = json.dumps(message | error).encode('utf-8')
+    return data
+
+
 class LocalInterface:
     """Lokale Schnittstelle für externe Programme (UDP)"""
 
@@ -268,6 +287,8 @@ class LocalInterface:
         self.node = node
         self.port = port
         self.sock: socket.socket | None = None
+        # Topic -> Adresse des Programms -> Ablaufzeit
+        self.clients: dict[str, dict[tuple[str, int], float]] = {}
 
     def start(self) -> None:
         """UDP Server starten"""
@@ -287,13 +308,30 @@ class LocalInterface:
         while True:
             try:
                 data, addr = await loop.sock_recvfrom(sock, 65536)
-                response = await self._process_command(data)
+                response = await self._process_command(data, addr)
                 await loop.sock_sendto(sock, json.dumps(response).encode('utf-8'), addr)
             except OSError as e:
                 logger.error(f"Fehler bei Schnittstelle: {e}")
                 await asyncio.sleep(0.1)
 
-    async def _process_command(self, data: bytes) -> dict[str, Any]:
+    async def forward(self, topic: str, payload: bytes, source_id: str) -> None:
+        """Nachricht an alle Programme mit gültigem Abo weiterleiten"""
+        now = time.monotonic()
+        clients = {a: t for a, t in self.clients.get(topic, {}).items() if t > now}
+        if not clients:
+            self.clients.pop(topic, None)
+            return
+        self.clients[topic] = clients
+        if self.sock is None:
+            return
+        data = encode_local_message(topic, payload, source_id)
+        for addr in list(clients):
+            try:
+                await asyncio.get_running_loop().sock_sendto(self.sock, data, addr)
+            except OSError as e:
+                logger.warning(f"Weiterleiten an {addr} fehlgeschlagen: {e}")
+
+    async def _process_command(self, data: bytes, addr: tuple[str, int]) -> dict[str, Any]:
         """Befehl von externem Programm verarbeiten"""
         try:
             msg = json.loads(data)
@@ -305,7 +343,15 @@ class LocalInterface:
                     return {'status': 'error', 'msg': 'Topic wird nicht angeboten'}
                 return {'status': 'ok', 'cmd': cmd}
             if cmd == 'subscribe':
-                await self.node.subscribe(msg['topic'])
+                topic = msg['topic']
+                if not isinstance(topic, str):
+                    raise TypeError("topic muss Text sein")
+                expires = time.monotonic() + LOCAL_SUBSCRIPTION_TIMEOUT
+                self.clients.setdefault(topic, {})[addr] = expires
+                await self.node.subscribe(topic)
+                return {'status': 'ok', 'cmd': cmd, 'expires_in': LOCAL_SUBSCRIPTION_TIMEOUT}
+            if cmd == 'unsubscribe':
+                self.clients.get(msg['topic'], {}).pop(addr, None)
                 return {'status': 'ok', 'cmd': cmd}
             return {'status': 'error', 'msg': 'Unbekannter Befehl'}
         except (ValueError, KeyError, TypeError, AttributeError) as e:
@@ -589,7 +635,7 @@ class PubSubNode:
             *(self._send(node_id, MessageType.TOPIC_MESSAGE, message) for node_id in receivers)
         )
         if topic in self.subscribed_topics:
-            await self._deliver_message(topic, payload)
+            await self._deliver_message(topic, payload, self.node_id)
         return True
 
     def get_providers(self, topic: str) -> list[str]:
@@ -627,8 +673,9 @@ class PubSubNode:
             await asyncio.sleep(SUBSCRIBE_INTERVAL)
             await self.refresh_subscriptions()
 
-    async def _deliver_message(self, topic: str, payload: bytes) -> None:
-        """Nachricht an Callbacks weitergeben"""
+    async def _deliver_message(self, topic: str, payload: bytes, source_id: str) -> None:
+        """Nachricht an externe Programme und Callbacks weitergeben"""
+        await self.local_interface.forward(topic, payload, source_id)
         for callback in self.message_callbacks.get(topic, []):
             try:
                 await callback(topic, payload)
@@ -678,7 +725,7 @@ class PubSubNode:
                     topic, data = decode_topic_message(payload)
                     if topic in self.subscribed_topics:
                         self.message_logger.log_message('received', topic, sender_id, data)
-                        await self._deliver_message(topic, data)
+                        await self._deliver_message(topic, data, sender_id)
                 case MessageType.SUBSCRIBE:
                     for topic in json.loads(payload):
                         if topic in self.provided_topics:

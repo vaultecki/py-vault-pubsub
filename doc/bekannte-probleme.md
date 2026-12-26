@@ -14,7 +14,8 @@ Stand: 26. Dezember 2026.
 - **Umleitung von Verbindungen.** Wer eine frische Ankündigung abfängt und schneller weitersendet, kann
   Verbindungen kurz auf seine Adresse lenken. Lesen oder fälschen kann er nichts, nur die Zustellung stören.
 - **Überlastung.** Es gibt keine Begrenzung für Verbindungen, Ankündigungen oder Rechenzeit je Absender.
-- **Lokale Schnittstelle ohne Anmeldung.** Jeder Prozess auf dem Rechner kann veröffentlichen.
+- **Lokale Schnittstelle ohne Anmeldung.** Jeder Prozess auf dem Rechner kann veröffentlichen und
+  mitlesen.
 - **Privater Schlüssel im Klartext.** Die Dateirechte schützen ihn, eine Passphrase gibt es nicht.
 
 ## Zustellung
@@ -28,7 +29,7 @@ Stand: 26. Dezember 2026.
 ## Fehlende Funktionen
 
 - Kein Abbestellen von Topics und kein Zurückziehen eigener Topics zur Laufzeit.
-- Externe Programme können über UDP nichts empfangen.
+- Externe Programme können über UDP keine Topics anbieten.
 - Keine zentrale Verwaltung: Einen Node muss jeder Peer selbst entfernen.
 - Die GUI zeigt eingehende Nachrichten nicht an und kann keine senden.
 
